@@ -25,6 +25,12 @@ static MENU_HELD: AtomicU32 = AtomicU32::new(0);
 static RELEASE: AtomicU32 = AtomicU32::new(0);
 static MENU_RELEASE: AtomicU32 = AtomicU32::new(0);
 static NAV_LATCH: AtomicU32 = AtomicU32::new(0);
+/// Recomp: buttons held as seen by each source (HID GetNpadState and menu_translate word) and both together.
+/// Combining both sources guarantees gamepad buttons still work on MHXXRecomp (where GetNpadState zeroing while open
+/// starves menu_translate of gamepad state) AND keyboard remapped menu actions still work without double-triggering.
+static PM_HID: AtomicU32 = AtomicU32::new(0);
+static PM_WORD: AtomicU32 = AtomicU32::new(0);
+static PM_SEEN: AtomicU32 = AtomicU32::new(0);
 /// Our button bits currently held (for key repeat of the d-pad/stick directions)
 static HELD_NOW: AtomicU32 = AtomicU32::new(0);
 /// Key repeat: a held direction repeats after REPEAT_DELAY_MS, then every REPEAT_MS (like the game's menus)
@@ -32,6 +38,15 @@ const REPEAT_DELAY_MS: u64 = 380;
 const REPEAT_MS: u64 = 70;
 static REPEAT_START: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atomic::AtomicU64::new(0) }; 4];
 static REPEAT_LAST: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Recomp: combine buttons held by HID and menu_translate -> (combined_held, newly_pressed)
+fn combine_recomp(source: &AtomicU32, held: u32) -> (u32, u32) {
+    source.store(held, Ordering::Release);
+    let both = PM_HID.load(Ordering::Acquire) | PM_WORD.load(Ordering::Acquire);
+    let newly = both & !PM_SEEN.swap(both, Ordering::AcqRel);
+    HELD_NOW.store(both, Ordering::Release);
+    (both, newly)
+}
 
 unsafe fn rd(p: u32) -> u32 {
     unsafe { ptr::read_unaligned(p as *const u32) }
@@ -84,7 +99,8 @@ fn from_hid(raw: u32) -> u32 {
     v
 }
 
-/// Recomp's final menu word (with key remapping) -> our button bits. +/- are not in the menu word and are read from HID.
+/// Recomp's final menu word (with key remapping) -> our button bits. +/- are not in it: they come from HID and from the
+/// word given to the translator (plus_minus).
 fn from_menu(word: u32) -> u32 {
     let mut v = 0;
     for (mask, b) in [
@@ -165,11 +181,10 @@ unsafe fn filter(index: usize, state: u32, id: u32) {
     let menu_pick = !owned && !overlay && crate::game_menu::HOT.load(Ordering::Acquire) && raw & 1 != 0;
     if menu_pick && pressed & bit(Button::A) != 0 {
         crate::game_menu::OPEN_REQUEST.store(true, Ordering::Release);
-        info!("[skill-sim] start menu: A on our entry (controller)");
     }
+    // On Recomp, combine ALL HID gamepad buttons with menu_translate keyboard actions so gamepad works even after HID zeroing.
+    let take = if recomp { combine_recomp(&PM_HID, mine).1 } else { pressed };
     if owned {
-        // Recomp reads the menu word (with key remapping). Only +/- come from HID.
-        let take = if recomp { pressed & (bit(Button::Plus) | bit(Button::Minus)) } else { pressed };
         EVENTS.fetch_or(take, Ordering::AcqRel);
     }
     // Block game input at the HID level (hardware, emulators and Recomp). Recomp also blocks in the menu translation function,
@@ -222,7 +237,15 @@ fn menu_translate(object: u32, word: u32) -> u32 {
         return mapped;
     }
     let pressed = mapped & !MENU_HELD.swap(mapped, Ordering::AcqRel);
-    HELD_NOW.store(from_menu(mapped), Ordering::Release);
+    let mut ours = from_menu(mapped) | from_menu(word | ((word >> 16) & 0xf0));
+    // + / - in the word Recomp gives this translator (its actions: Minus 0x1, Plus 0x8; the translation drops them)
+    if word & 0x1 != 0 {
+        ours |= bit(Button::Minus);
+    }
+    if word & 0x8 != 0 {
+        ours |= bit(Button::Plus);
+    }
+    let (_, newly) = combine_recomp(&PM_WORD, ours);
     // Recomp: keyboard decide keys etc. only arrive as menu words. Decide on our entry opens the window and is not passed to the game.
     if !owned && crate::game_menu::HOT.load(Ordering::Acquire) && mapped & 0x2000 != 0 {
         if pressed & 0x2000 != 0 {
@@ -231,7 +254,7 @@ fn menu_translate(object: u32, word: u32) -> u32 {
         MENU_RELEASE.fetch_or(0x2000, Ordering::AcqRel);
     }
     if owned {
-        EVENTS.fetch_or(from_menu(pressed), Ordering::AcqRel);
+        EVENTS.fetch_or(newly, Ordering::AcqRel);
     }
     let release = MENU_RELEASE.load(Ordering::Relaxed) & mapped;
     MENU_RELEASE.store(if owned { mapped } else { release }, Ordering::Release);

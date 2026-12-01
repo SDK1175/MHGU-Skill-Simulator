@@ -43,7 +43,6 @@ mod storage;
 mod ui;
 mod window_view;
 mod ext_block;
-mod mod_menu;
 mod picture;
 mod purplelib;
 
@@ -62,8 +61,7 @@ struct Shared {
 }
 unsafe impl Sync for Shared {}
 impl Shared {
-    /// Wait at most ms (for drawing). Waiting while the compute thread briefly holds the lock keeps the window from flickering,
-    /// and if the compute thread never releases it the game still does not stop (only that frame is skipped).
+    /// Wait at most ms for the app state so the worker cannot stall the game thread indefinitely.
     fn wait_with<R>(&self, ms: u64, f: impl FnOnce(&mut Plugin) -> R) -> Option<R> {
         let start = clock::ticks();
         let mut spins = 0;
@@ -170,7 +168,6 @@ fn main() {
     }
     LOGGING.store(app.logging, Ordering::Relaxed);
     game_menu::install(base);
-    mod_menu::init();
     sound::install(base);
     let input_ready = input::retry(base);
     unsafe { *STATE.data.get() = Some(Plugin { app, slot: None, playing: false, input_ready, save_age: 0, prefs_dirty: false, pending: alloc::vec::Vec::new(), was_open: false, kbm: false, inv_logged: false, logged_job: 0 }) };
@@ -203,6 +200,7 @@ fn worker() {
             core::hint::spin_loop();
         }
         let held = clock::ticks();
+        let mut search_args = None;
         busy = STATE.with(|p| {
             WORKER_STAGE.store(1, Ordering::Relaxed);
             for b in core::mem::take(&mut p.pending) {
@@ -220,12 +218,12 @@ fn worker() {
                 press(&mut p.app, b);
             }
             // When a new search starts, log the PC searcher arguments for the same conditions (to reproduce slow conditions)
-            if let Some(job) = &p.app.job {
+            if let Some(job) = &mut p.app.job {
                 if p.logged_job != job.started {
                     p.logged_job = job.started;
                     log_heap("before search");
                     if logging() {
-                        log_long("[skill-sim] query", &job.args);
+                        search_args = Some(core::mem::take(&mut job.args));
                     }
                 }
             }
@@ -289,6 +287,9 @@ fn worker() {
         let held_ms = clock::ms_since(held);
         if held_ms >= 30 {
             warn!("[skill-sim] worker held the lock {} ms (stage {})", held_ms, WORKER_STAGE.load(Ordering::Relaxed));
+        }
+        if let Some(args) = search_args {
+            log_long("[skill-sim] query", &args);
         }
         // The set search runs outside the lock (including exchanging sets with helpers and converting results at the end):
         // inside the lock, exchanges took hundreds of ms with many results and the window flickered (2026-11-18)
@@ -385,10 +386,6 @@ pub extern "C" fn forge_onUpdate(_dt: f32) {
         return;
     }
     game_menu::update();
-    // Mod menu host (Wishlist) asked to open our window: the same path as our own menu entry
-    if mod_menu::update() {
-        game_menu::OPEN_REQUEST.store(true, Ordering::Release);
-    }
     let input_ready = input::retry(base);
     let (slot, playing) = session::update();
     let overlay = forge::graphics::Graphics::is_menu_visible();
@@ -421,7 +418,6 @@ pub extern "C" fn forge_onUpdate(_dt: f32) {
                 info!("[skill-sim] open asked, not opened: playing {playing}, input ready {input_ready} (slot {slot}, {quiet} frames since the title)");
             }
         }
-        mod_menu::set_ready(playing && input_ready && !p.app.open);
         // Inventory (equipment box, charms, equipped, items): re-read every time the window opens (it cannot change in game while the window is open)
         if p.app.open && !p.was_open && playing {
             match inventory::read(base) {
@@ -437,6 +433,19 @@ pub extern "C" fn forge_onUpdate(_dt: f32) {
                             inv.items.len()
                         );
                         p.inv_logged = true;
+                    }
+                    // Every open: compare these counts with the smithy's lists in game
+                    match &inv.smithy {
+                        Some(s) => info!(
+                            "[skill-sim] smithy list: armor {} / {}, decorations {} / {} (recipes {} / {})",
+                            s.armor.len(),
+                            p.app.db.recipe_armor_count(),
+                            s.jewels.len(),
+                            p.app.db.gd.jewels.len(),
+                            s.deco_recipes,
+                            crate::generated::unlock::DECO_KEYS.len()
+                        ),
+                        None => error!("[skill-sim] smithy list unavailable: 'smithy only' searches are refused"),
                     }
                     p.app.apply_inventory(inv);
                 }
@@ -539,6 +548,8 @@ static FRAME_STAT: FrameStat = FrameStat {
     draw: core::sync::atomic::AtomicU64::new(0),
     start: core::sync::atomic::AtomicU64::new(0),
 };
+const RENDER_LOCK_MS: u64 = 5;
+static LAST_RENDER_TIMEOUT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 #[unsafe(no_mangle)]
 pub extern "C" fn forge_onImGuiFreeRender() {
@@ -547,11 +558,8 @@ pub extern "C" fn forge_onImGuiFreeRender() {
     }
     prompts::refresh();
     let t0 = clock::ticks();
-    let mut drawn = 0u64;
-    let mut window_drawn = false;
-    let r = STATE.wait_with(100, |p| {
+    let r = STATE.wait_with(RENDER_LOCK_MS, |p| {
         if p.app.open {
-            window_drawn = true;
             let t1 = clock::ticks();
             if !forge::graphics::Graphics::is_menu_visible() {
                 ui::mouse_shield();
@@ -562,25 +570,34 @@ pub extern "C" fn forge_onImGuiFreeRender() {
             if !ext_block::guest_modal() {
                 p.pending.extend(presses);
             }
-            // Tell other mods (Better-Skillinfo, Wishlist) where our window is this frame
-            window_view::publish(ui::shared_view());
-            ext_block::publish(ui::shared_ext());
-            drawn = clock::ticks() - t1;
             if logging() {
-                FRAME_STAT.with(t1 - t0, drawn, p.app.job.is_some() || p.app.job_out.is_some());
+                FRAME_STAT.with(t1 - t0, clock::ticks() - t1, p.app.job.is_some() || p.app.job_out.is_some());
             }
         }
+        p.app.open
     });
-    if r.is_some() && !window_drawn {
-        window_view::publish(None); // window closed this frame
-        ext_block::publish(None);
+    match r {
+        Some(true) => {}
+        Some(false) => ui::clear_frame(),
+        None => {
+            let replayed = ui::replay_last_frame();
+            if replayed {
+                if !forge::graphics::Graphics::is_menu_visible() {
+                    ui::mouse_shield();
+                }
+            } else {
+                ui::clear_frame();
+            }
+            if logging() {
+                let last = LAST_RENDER_TIMEOUT.load(Ordering::Relaxed);
+                if last == 0 || clock::ms_since(last) >= 1000 {
+                    LAST_RENDER_TIMEOUT.store(clock::ticks(), Ordering::Relaxed);
+                    warn!("[skill-sim] render lock busy over {} ms, replayed={}, worker stage {}", RENDER_LOCK_MS, replayed, WORKER_STAGE.load(Ordering::Relaxed));
+                }
+            }
+        }
     }
-    if r.is_none() {
-        // The lock was not obtained within 100 ms, so this frame did not draw the window (flicker): what was the compute thread doing
-        // 0 idle, 1 buttons, 2 cause analysis/extra skills, 3 alternatives prep, 5 around building searchers outside the lock, 6 saving search memory,
-        // 7 take/put of the set search (computed outside the lock), 8 take/put of alternatives, 9 cause analysis, 10 extra skills
-        warn!("[skill-sim] frame skipped: lock busy over 100 ms, worker stage {}", WORKER_STAGE.load(Ordering::Relaxed));
-    }
+    ui::publish_shared();
 }
 
 #[unsafe(no_mangle)]

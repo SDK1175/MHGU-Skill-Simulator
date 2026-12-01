@@ -61,7 +61,7 @@ unsafe fn rh(p: u32) -> u16 {
 /// Where 1.4.0's data at base + `offset` is in the running game. MHXX Recomp (a port of Monster Hunter XX that runs
 /// MHGU plugins) has the game's data elsewhere and says where (`mhxx_gu_data`, 0 for an offset it doesn't know);
 /// everywhere else it is base + offset.
-fn gu_data(base: u32, offset: u32) -> u32 {
+pub fn gu_data(base: u32, offset: u32) -> u32 {
     #[cfg(target_arch = "arm")]
     if crate::input::is_recomp() {
         unsafe extern "C" {
@@ -69,6 +69,21 @@ fn gu_data(base: u32, offset: u32) -> u32 {
         }
         // (MHGU Recomp lacks the import: it returns 0 there, and a warning is logged once)
         let a = unsafe { mhxx_gu_data(offset) };
+        if a != 0 {
+            return a;
+        }
+    }
+    base.wrapping_add(offset)
+}
+
+/// Where 1.4.0's code at base + `offset` is in the running game (`mhxx_gu_code` on MHXX Recomp; base + offset elsewhere).
+pub fn gu_code(base: u32, offset: u32) -> u32 {
+    #[cfg(target_arch = "arm")]
+    if crate::input::is_recomp() {
+        unsafe extern "C" {
+            fn mhxx_gu_code(offset: u32) -> u32;
+        }
+        let a = unsafe { mhxx_gu_code(offset) };
         if a != 0 {
             return a;
         }
